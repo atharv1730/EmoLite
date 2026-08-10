@@ -9,3 +9,4 @@ matplotlib>=3.8,<4
 seaborn>=0.13,<1
 numpy>=1.26,<3
 pandas>=2.0,<3
+tqdm>=4.66,<5
