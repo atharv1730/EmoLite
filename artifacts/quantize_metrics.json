@@ -1,0 +1,12 @@
+{
+  "original_size_mb": 255.66,
+  "quantized_size_mb": 132.52,
+  "size_reduction_pct": 48.2,
+  "original_p50_ms": 17.99,
+  "quantized_p50_ms": 30.53,
+  "original_p95_ms": 36.96,
+  "quantized_p95_ms": 69.12,
+  "original_weighted_f1": 0.6856161599765535,
+  "quantized_weighted_f1": 0.6812496034881461,
+  "f1_degradation_pct": 0.64
+}
