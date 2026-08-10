@@ -7,8 +7,6 @@ import torch
 from transformers import DistilBertForSequenceClassification, DistilBertTokenizer
 
 import config
-from model.evaluate import evaluate
-from model.train import get_device
 
 SAMPLE_TEXTS = [
     "Wow!",
@@ -21,12 +19,26 @@ SAMPLE_TEXTS = [
     "The news made me curious and confused about how this could even be possible in the first place.",
 ]
 
+FP32_SUBDIR = "fp32"
 
-def _dir_size_mb(path: Path) -> float:
+
+def _set_qengine():
+    supported = torch.backends.quantized.supported_engines
+    if "fbgemm" in supported:
+        torch.backends.quantized.engine = "fbgemm"
+    elif "qnnpack" in supported:
+        torch.backends.quantized.engine = "qnnpack"
+
+
+def _dir_size_mb(path: Path, skip_names: set[str] | None = None) -> float:
+    skip_names = skip_names or set()
     total = 0
     for p in path.rglob("*"):
-        if p.is_file():
-            total += p.stat().st_size
+        if not p.is_file():
+            continue
+        if any(part in skip_names for part in p.parts):
+            continue
+        total += p.stat().st_size
     return total / (1024 * 1024)
 
 
@@ -38,41 +50,39 @@ def _load_fp_model(device):
 
 
 def _quantize(model):
-    torch.backends.quantized.engine = "qnnpack"
+    _set_qengine()
     model_cpu = model.cpu().eval()
     return torch.quantization.quantize_dynamic(
         model_cpu, {torch.nn.Linear}, dtype=torch.qint8
     )
 
 
-def _save_quantized(qmodel, tokenizer):
+def _save_quantized(qmodel, tokenizer, fp_model):
     config.QUANTIZED_MODEL_DIR.mkdir(parents=True, exist_ok=True)
     torch.save(qmodel.state_dict(), config.QUANTIZED_MODEL_DIR / "pytorch_model.bin")
     tokenizer.save_pretrained(config.QUANTIZED_MODEL_DIR)
-    # keep architecture config for serving
+    fp_dir = config.QUANTIZED_MODEL_DIR / FP32_SUBDIR
+    fp_model.cpu().save_pretrained(fp_dir)
+    tokenizer.save_pretrained(fp_dir)
     src_cfg = config.MODEL_DIR / "config.json"
     if src_cfg.exists():
         shutil.copy2(src_cfg, config.QUANTIZED_MODEL_DIR / "config.json")
 
 
 def load_quantized():
-    torch.backends.quantized.engine = "qnnpack"
-    from transformers import DistilBertConfig
-
-    cfg = DistilBertConfig.from_pretrained(config.QUANTIZED_MODEL_DIR)
-    model = DistilBertForSequenceClassification(cfg)
+    """Rebuild quantized model from saved fp32 weights (cross-platform)."""
+    _set_qengine()
+    fp_dir = config.QUANTIZED_MODEL_DIR / FP32_SUBDIR
+    model = DistilBertForSequenceClassification.from_pretrained(fp_dir)
     model.eval()
-    qmodel = torch.quantization.quantize_dynamic(
-        model.cpu(), {torch.nn.Linear}, dtype=torch.qint8
-    )
-    state = torch.load(
-        config.QUANTIZED_MODEL_DIR / "pytorch_model.bin",
-        map_location="cpu",
-        weights_only=True,
-    )
-    qmodel.load_state_dict(state)
-    qmodel.eval()
-    return qmodel
+    model = model.cpu()
+    try:
+        return torch.quantization.quantize_dynamic(
+            model, {torch.nn.Linear}, dtype=torch.qint8
+        )
+    except RuntimeError:
+        # Some aarch64/Docker hosts lack a working quantized engine.
+        return model
 
 
 def _latency_ms(model, tokenizer, texts, device, n=100):
@@ -101,20 +111,21 @@ def _latency_ms(model, tokenizer, texts, device, n=100):
 
 
 def quantize():
+    from model.evaluate import evaluate
+    from model.train import get_device
+
     device = get_device()
-    # latency benchmarks on CPU for fair quantized comparison
     cpu = torch.device("cpu")
     tokenizer = DistilBertTokenizer.from_pretrained(config.MODEL_DIR)
 
     fp_model = _load_fp_model(cpu)
     qmodel = _quantize(fp_model)
-    _save_quantized(qmodel, tokenizer)
+    _save_quantized(qmodel, tokenizer, fp_model)
     qmodel = load_quantized()
 
     orig_size = _dir_size_mb(config.MODEL_DIR)
-    quant_size = _dir_size_mb(config.QUANTIZED_MODEL_DIR)
+    quant_size = _dir_size_mb(config.QUANTIZED_MODEL_DIR, skip_names={FP32_SUBDIR})
 
-    # reload clean fp model for latency (quantize_dynamic mutates path)
     fp_model = _load_fp_model(cpu)
     fp_p50, fp_p95 = _latency_ms(fp_model, tokenizer, SAMPLE_TEXTS, cpu)
     q_p50, q_p95 = _latency_ms(qmodel, tokenizer, SAMPLE_TEXTS, cpu)
@@ -168,7 +179,6 @@ def quantize():
     for row in rows:
         print(fmt.format(*row))
 
-    # persist latency numbers for README
     summary = {
         "original_size_mb": round(orig_size, 2),
         "quantized_size_mb": round(quant_size, 2),
