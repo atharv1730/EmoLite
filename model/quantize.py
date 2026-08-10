@@ -55,9 +55,12 @@ def _save_quantized(qmodel, tokenizer):
         shutil.copy2(src_cfg, config.QUANTIZED_MODEL_DIR / "config.json")
 
 
-def _load_quantized():
+def load_quantized():
     torch.backends.quantized.engine = "qnnpack"
-    model = DistilBertForSequenceClassification.from_pretrained(config.MODEL_DIR)
+    from transformers import DistilBertConfig
+
+    cfg = DistilBertConfig.from_pretrained(config.QUANTIZED_MODEL_DIR)
+    model = DistilBertForSequenceClassification(cfg)
     model.eval()
     qmodel = torch.quantization.quantize_dynamic(
         model.cpu(), {torch.nn.Linear}, dtype=torch.qint8
@@ -106,7 +109,7 @@ def quantize():
     fp_model = _load_fp_model(cpu)
     qmodel = _quantize(fp_model)
     _save_quantized(qmodel, tokenizer)
-    qmodel = _load_quantized()
+    qmodel = load_quantized()
 
     orig_size = _dir_size_mb(config.MODEL_DIR)
     quant_size = _dir_size_mb(config.QUANTIZED_MODEL_DIR)
